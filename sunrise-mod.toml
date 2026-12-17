@@ -1,6 +1,6 @@
 id = "sunrise_backups"
 name = "sunrise-backups"
-version = "0.1.0"
+version = "0.1.1"
 description = "Scheduled world backup and snapshot orchestration with rotation, pinning and alerts"
 license = "PolyForm-Shield-1.0.0"
 api = "0.2"

@@ -5,6 +5,8 @@ pub mod commands;
 pub mod config;
 pub mod model;
 pub mod service;
+pub mod sha256;
+pub mod snapshot;
 
 use std::sync::Arc;
 
@@ -12,12 +14,13 @@ use sunrise_plugin_sdk::error::SdkResult;
 use sunrise_plugin_sdk::manager::{Plugin, PluginContext};
 use sunrise_plugin_sdk::plugin::{ApiVersion, PluginMeta};
 
-pub use commands::COMMAND_NAME;
+pub use commands::{ADMIN_PERMISSION, COMMAND_NAME};
 pub use config::BackupConfig;
 pub use model::{BackupRecord, BackupStatus, ManifestLedger};
 pub use service::{
     BackupOutcome, BackupService, BackupStatusSummary, DeleteOutcome, PinOutcome, UnpinOutcome,
 };
+pub use snapshot::{SnapshotBundle, SnapshotPayload, WorldMetadata};
 
 pub const PLUGIN_NAME: &str = "sunrise-backups";
 

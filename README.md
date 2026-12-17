@@ -15,9 +15,19 @@ link, or depend on any upstream Java plugin or Bukkit/Paper classes.
 - Periodic snapshots driven by Folia's `GlobalRegionScheduler::run_at_fixed_rate`.
 - Configurable `BackupConfig { interval_ticks, max_backups, broadcast_alerts,
   worlds, backup_label_prefix }`, persisted through `ConfigStore`.
+- Real per-snapshot bundles written through `ConfigStore::save_raw` at
+  `snapshots/<id>.json`: each bundle embeds world metadata, the active
+  `BackupConfig`, the serialized payload byte length and its SHA-256 digest.
+  `size_bytes` is the actual written bundle length, and write failures are
+  recorded as `failed` instead of fabricating an estimate. Because the SDK does
+  not expose raw world-region filesystem paths to plugins, the bundle is a
+  `ConfigStore`-backed snapshot record rather than a tar/zip of region files.
 - A manifest ledger (`BackupRecord { id, label, created_at_ms, worlds,
-  size_bytes, status }`) stored through `ConfigStore::save_raw`, with no raw
-  filesystem access in the plugin lifecycle.
+  size_bytes, status }`) stored as `manifest.json` through
+  `ConfigStore::save_raw`, with wall-clock UNIX epoch timestamps that stay
+  monotonic across restarts. Scheduled archival and manifest persistence run
+  off the Folia tick thread via the async scheduler.
+- `/backup` requires the `sunrise.backups.admin` permission.
 - Retention/rotation: oldest unpinned snapshots are pruned beyond
   `max_backups`; pinning protects a snapshot from automatic rotation.
 - Pre- and post-backup `server.broadcast(...)` alerts.
@@ -44,17 +54,17 @@ On first enable the plugin writes `config.json` in its data directory:
 
 ```json
 {
-  "interval_ticks": 6000,
-  "max_backups": 5,
+  "interval_ticks": 36000,
+  "max_backups": 12,
   "broadcast_alerts": true,
   "worlds": [],
   "backup_label_prefix": "backup-"
 }
 ```
 
-An empty `worlds` list snapshots every world reported by the server, falling
-back to `world` when the host reports none. The manifest ledger is persisted as
-`manifest.json`.
+`interval_ticks` must be at least `1200` (60 seconds). An empty `worlds` list
+snapshots every world reported by the server, falling back to `world` when the
+host reports none. The manifest ledger is persisted as `manifest.json`.
 
 ## Quick start
 

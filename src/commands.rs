@@ -10,9 +10,11 @@ use sunrise_plugin_sdk::plugin::CommandResult;
 use sunrise_plugin_sdk::server::ServerContext;
 
 use crate::PLUGIN_NAME;
+use crate::model::BackupStatus;
 use crate::service::{BackupService, DeleteOutcome, PinOutcome, UnpinOutcome};
 
 pub const COMMAND_NAME: &str = "backup";
+pub const ADMIN_PERMISSION: &str = "sunrise.backups.admin";
 const USAGE: &str =
     "Usage: /backup <now [label]|list|pin <id>|unpin <id>|delete <id>|status|reload>";
 
@@ -22,6 +24,7 @@ pub fn register_commands(
 ) -> SdkResult<()> {
     let spec = CommandSpec::new(COMMAND_NAME)
         .alias("backups")
+        .permission(ADMIN_PERMISSION)
         .description("Manage scheduled server backups")
         .usage(USAGE)
         .arg(
@@ -115,7 +118,7 @@ fn handle_command(
                 None
             };
             match service.trigger_backup(server, PLUGIN_NAME, label) {
-                Ok(outcome) => {
+                Ok(outcome) if outcome.record.status == BackupStatus::Completed => {
                     let mut message = format!(
                         "Created backup {} ({}), {} bytes, {} records tracked.",
                         outcome.record.id,
@@ -133,6 +136,13 @@ fn handle_command(
                     }
                     sink.send_message(&message);
                     CommandResult::Ok(Some(outcome.record.id))
+                }
+                Ok(outcome) => {
+                    sink.send_message(&format!(
+                        "Backup {} failed; recorded with status {}.",
+                        outcome.record.id, outcome.record.status
+                    ));
+                    CommandResult::Error(format!("backup {} failed", outcome.record.id))
                 }
                 Err(err) => {
                     sink.send_message(&format!("Backup failed: {err}"));

@@ -3,8 +3,9 @@ use sunrise_plugin_sdk::error::{SdkError, SdkResult};
 
 pub const CONFIG_PATH: &str = "config.json";
 pub const MANIFEST_PATH: &str = "manifest.json";
-pub const DEFAULT_INTERVAL_TICKS: u64 = 6_000;
-pub const DEFAULT_MAX_BACKUPS: usize = 5;
+pub const MIN_INTERVAL_TICKS: u64 = 1_200;
+pub const DEFAULT_INTERVAL_TICKS: u64 = 36_000;
+pub const DEFAULT_MAX_BACKUPS: usize = 12;
 pub const DEFAULT_LABEL_PREFIX: &str = "backup-";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,10 +32,10 @@ impl Default for BackupConfig {
 
 impl BackupConfig {
     pub fn validate(&self) -> SdkResult<()> {
-        if self.interval_ticks == 0 {
-            return Err(SdkError::ConfigError(
-                "interval_ticks must be greater than zero".to_owned(),
-            ));
+        if self.interval_ticks < MIN_INTERVAL_TICKS {
+            return Err(SdkError::ConfigError(format!(
+                "interval_ticks must be at least {MIN_INTERVAL_TICKS} (60 seconds)"
+            )));
         }
         if self.max_backups == 0 {
             return Err(SdkError::ConfigError(
@@ -52,5 +53,31 @@ impl BackupConfig {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interval_below_minimum_is_rejected() {
+        let config = BackupConfig {
+            interval_ticks: MIN_INTERVAL_TICKS - 1,
+            ..BackupConfig::default()
+        };
+        assert!(matches!(config.validate(), Err(SdkError::ConfigError(_))));
+    }
+
+    #[test]
+    fn interval_at_minimum_and_defaults_are_accepted() {
+        let minimum = BackupConfig {
+            interval_ticks: MIN_INTERVAL_TICKS,
+            ..BackupConfig::default()
+        };
+        assert!(minimum.validate().is_ok());
+        assert!(BackupConfig::default().validate().is_ok());
+        assert_eq!(BackupConfig::default().interval_ticks, 36_000);
+        assert_eq!(BackupConfig::default().max_backups, 12);
     }
 }

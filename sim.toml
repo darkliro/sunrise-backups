@@ -4,6 +4,7 @@ plugin_type = "SunriseBackupsPlugin"
 name = "lifecycle_and_commands"
 actions = [
     "join TestPlayer",
+    "grant_perm TestPlayer sunrise.backups.admin",
     "cmd TestPlayer /backup status",
     "assert_msg 0 stored",
     "cmd TestPlayer /backup now nightly",
@@ -48,9 +49,23 @@ actions = [
     "console_cmd /backup now six",
     "assert_msg Created backup bk-000006",
     "console_cmd /backup now seven",
+    "assert_msg Created backup bk-000007",
+    "console_cmd /backup now eight",
+    "assert_msg Created backup bk-000008",
+    "console_cmd /backup now nine",
+    "assert_msg Created backup bk-000009",
+    "console_cmd /backup now ten",
+    "assert_msg Created backup bk-000010",
+    "console_cmd /backup now eleven",
+    "assert_msg Created backup bk-000011",
+    "console_cmd /backup now twelve",
+    "assert_msg Created backup bk-000012",
+    "console_cmd /backup now thirteen",
+    "assert_msg Created backup bk-000013",
+    "console_cmd /backup now fourteen",
     "assert_msg Pruned: bk-000001",
     "console_cmd /backup list",
-    "assert_msg bk-000007",
+    "assert_msg bk-000014",
     "console_cmd /backup list",
     "assert_msg [pinned]",
 ]
@@ -59,8 +74,9 @@ actions = [
 name = "aliases_and_reload"
 actions = [
     "join AliasAdmin",
+    "grant_perm AliasAdmin sunrise.backups.admin",
     "cmd AliasAdmin /backups status",
-    "assert_msg max_backups=5",
+    "assert_msg max_backups=12",
     "cmd AliasAdmin /backups now alias-test",
     "assert_msg Created backup bk-000001 (alias-test)",
     "cmd AliasAdmin /backups list",
