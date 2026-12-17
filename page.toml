@@ -33,7 +33,7 @@ Requires `sunrise.backups.admin`; alias `/backups`
 - Folia global region scheduler support
 """
 authors = ["darkliro"]
-license = "MIT"
+license = "PolyForm-Shield-1.0.0"
 homepage = "https://github.com/darkliro/sunrise-backups"
 issues = "https://github.com/darkliro/sunrise-backups/issues"
 icon = "icon.png"
