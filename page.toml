@@ -1,0 +1,44 @@
+name = "sunrise-backups"
+summary = "Scheduled ConfigStore state snapshots with manifest rotation, pinning and alerts."
+description = """
+Scheduled snapshot orchestration for Sunrise servers, built on the SDK `ConfigStore`.
+
+Note: snapshots are `ConfigStore`-backed state records with metadata and SHA-256 digests, not tar/zip archives of world region files.
+
+## Features
+
+- Periodic snapshots driven by the Folia `GlobalRegionScheduler`
+- Real per-snapshot bundles saved through `ConfigStore::save_raw` at `snapshots/<id>.json`
+- Manifest ledger with wall-clock UNIX timestamps and recorded failure status
+- Off-tick archival and manifest persistence via the async scheduler
+- Retention/rotation: oldest unpinned snapshots are pruned beyond `max_backups`
+- Pinning protects a snapshot from automatic rotation
+- Pre- and post-backup broadcasts
+- `BackupService` registered in the `ServiceRegistry`
+
+## Commands
+
+Requires `sunrise.backups.admin`; alias `/backups`
+
+- `/backup now [label]` — create a snapshot immediately
+- `/backup list` — list stored snapshots with pin markers
+- `/backup pin <id>` / `/backup unpin <id>` — manage rotation protection
+- `/backup delete <id>` — delete an unpinned snapshot
+- `/backup status` — show schedule, retention and latest snapshot
+- `/backup reload` — reload `config.json` and reschedule
+
+## Requirements
+
+- Sunrise server with Plugin SDK 8.x (API 0.2)
+- Folia global region scheduler support
+"""
+authors = ["darkliro"]
+license = "MIT"
+homepage = "https://github.com/darkliro/sunrise-backups"
+issues = "https://github.com/darkliro/sunrise-backups/issues"
+icon = "icon.png"
+categories = ["management", "storage"]
+
+[[screenshots]]
+path = "overview.png"
+caption = "sunrise-backups overview"
