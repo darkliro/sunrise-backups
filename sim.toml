@@ -1,0 +1,72 @@
+plugin_type = "SunriseBackupsPlugin"
+
+[[cases]]
+name = "lifecycle_and_commands"
+actions = [
+    "join TestPlayer",
+    "cmd TestPlayer /backup status",
+    "assert_msg 0 stored",
+    "cmd TestPlayer /backup now nightly",
+    "assert_msg Created backup bk-000001 (nightly)",
+    "cmd TestPlayer /backup list",
+    "assert_msg bk-000001",
+    "cmd TestPlayer /backup pin bk-000001",
+    "assert_msg Pinned backup bk-000001",
+    "cmd TestPlayer /backup status",
+    "assert_msg 1 pinned",
+    "cmd TestPlayer /backup list",
+    "assert_msg [pinned]",
+    "cmd TestPlayer /backup unpin bk-000001",
+    "assert_msg Unpinned backup bk-000001",
+    "cmd TestPlayer /backup delete bk-000001",
+    "assert_msg Deleted backup bk-000001",
+    "cmd TestPlayer /backup list",
+    "assert_msg No backups stored",
+    "reload",
+    "cmd TestPlayer /backup status",
+    "assert_msg 0 stored",
+    "cmd TestPlayer /backup reload",
+    "assert_msg Reloaded backup configuration",
+    "quit TestPlayer",
+]
+
+[[cases]]
+name = "console_rotation_and_retention"
+actions = [
+    "console_cmd /backup now one",
+    "assert_msg Created backup bk-000001",
+    "console_cmd /backup now two",
+    "assert_msg Created backup bk-000002",
+    "console_cmd /backup now three",
+    "assert_msg Created backup bk-000003",
+    "console_cmd /backup now four",
+    "assert_msg Created backup bk-000004",
+    "console_cmd /backup now five",
+    "assert_msg Created backup bk-000005",
+    "console_cmd /backup pin bk-000003",
+    "assert_msg Pinned backup bk-000003",
+    "console_cmd /backup now six",
+    "assert_msg Created backup bk-000006",
+    "console_cmd /backup now seven",
+    "assert_msg Pruned: bk-000001",
+    "console_cmd /backup list",
+    "assert_msg bk-000007",
+    "console_cmd /backup list",
+    "assert_msg [pinned]",
+]
+
+[[cases]]
+name = "aliases_and_reload"
+actions = [
+    "join AliasAdmin",
+    "cmd AliasAdmin /backups status",
+    "assert_msg max_backups=5",
+    "cmd AliasAdmin /backups now alias-test",
+    "assert_msg Created backup bk-000001 (alias-test)",
+    "cmd AliasAdmin /backups list",
+    "assert_msg alias-test",
+    "cmd AliasAdmin /backups reload",
+    "assert_msg Reloaded backup configuration",
+    "tick 5",
+    "quit AliasAdmin",
+]

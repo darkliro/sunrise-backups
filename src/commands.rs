@@ -1,0 +1,254 @@
+use std::sync::Arc;
+
+use sunrise_plugin_sdk::actor::MessageSink;
+use sunrise_plugin_sdk::brigadier::ArgumentType;
+use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
+use sunrise_plugin_sdk::config::ScopedConfigStore;
+use sunrise_plugin_sdk::error::SdkResult;
+use sunrise_plugin_sdk::manager::PluginContext;
+use sunrise_plugin_sdk::plugin::CommandResult;
+use sunrise_plugin_sdk::server::ServerContext;
+
+use crate::PLUGIN_NAME;
+use crate::service::{BackupService, DeleteOutcome, PinOutcome, UnpinOutcome};
+
+pub const COMMAND_NAME: &str = "backup";
+const USAGE: &str =
+    "Usage: /backup <now [label]|list|pin <id>|unpin <id>|delete <id>|status|reload>";
+
+pub fn register_commands(
+    ctx: &mut PluginContext<'_>,
+    service: Arc<BackupService>,
+) -> SdkResult<()> {
+    let spec = CommandSpec::new(COMMAND_NAME)
+        .alias("backups")
+        .description("Manage scheduled server backups")
+        .usage(USAGE)
+        .arg(
+            ArgSpec::optional("action")
+                .with_suggestions(["now", "list", "pin", "unpin", "delete", "status", "reload"]),
+        )
+        .arg(ArgSpec::optional("argument").with_type(ArgumentType::GreedyString));
+    ctx.register_command(
+        spec,
+        Box::new(move |command_ctx, server, sink| {
+            handle_command(&service, command_ctx, server, sink)
+        }),
+    )?;
+    Ok(())
+}
+
+fn handle_command(
+    service: &Arc<BackupService>,
+    command_ctx: &CommandContext<'_>,
+    server: &mut dyn ServerContext,
+    sink: &mut dyn MessageSink,
+) -> CommandResult {
+    let args = command_ctx.args;
+    let action = args
+        .first()
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_default();
+    match action.as_str() {
+        "" | "help" => {
+            sink.send_message(USAGE);
+            CommandResult::Ok(None)
+        }
+        "status" => {
+            let status = service.status();
+            sink.send_message(&format!(
+                "Backups: {} stored, {} pinned, max_backups={}, interval_ticks={}, scheduled={}, alerts={}, worlds={}",
+                status.total_records,
+                status.pinned_records,
+                status.config.max_backups,
+                status.config.interval_ticks,
+                status.scheduled,
+                status.config.broadcast_alerts,
+                if status.config.worlds.is_empty() {
+                    "all".to_owned()
+                } else {
+                    status.config.worlds.join(",")
+                }
+            ));
+            if let Some(latest) = status.latest {
+                sink.send_message(&format!(
+                    "Latest: {} ({}, {}, {} bytes, {})",
+                    latest.id, latest.label, latest.status, latest.size_bytes, latest.created_at_ms
+                ));
+            } else {
+                sink.send_message("Latest: none");
+            }
+            CommandResult::Ok(None)
+        }
+        "list" => {
+            let records = service.records();
+            let pinned = service.pinned_ids();
+            if records.is_empty() {
+                sink.send_message("No backups stored.");
+            } else {
+                sink.send_message(&format!("Backups ({}):", records.len()));
+                for record in records {
+                    let marker = if pinned.contains(&record.id) {
+                        " [pinned]"
+                    } else {
+                        ""
+                    };
+                    sink.send_message(&format!(
+                        "{} {} {} {} bytes {} worlds={}{}",
+                        record.id,
+                        record.label,
+                        record.status,
+                        record.size_bytes,
+                        record.created_at_ms,
+                        record.worlds.join(","),
+                        marker
+                    ));
+                }
+            }
+            CommandResult::Ok(None)
+        }
+        "now" => {
+            let label = if args.len() > 1 {
+                let joined = args[1..].join(" ");
+                Some(joined)
+            } else {
+                None
+            };
+            match service.trigger_backup(server, PLUGIN_NAME, label) {
+                Ok(outcome) => {
+                    let mut message = format!(
+                        "Created backup {} ({}), {} bytes, {} records tracked.",
+                        outcome.record.id,
+                        outcome.record.label,
+                        outcome.record.size_bytes,
+                        outcome.total_records
+                    );
+                    if !outcome.pruned.is_empty() {
+                        let ids: Vec<&str> = outcome
+                            .pruned
+                            .iter()
+                            .map(|record| record.id.as_str())
+                            .collect();
+                        message.push_str(&format!(" Pruned: {}.", ids.join(", ")));
+                    }
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(outcome.record.id))
+                }
+                Err(err) => {
+                    sink.send_message(&format!("Backup failed: {err}"));
+                    CommandResult::Error(err.to_string())
+                }
+            }
+        }
+        "pin" | "unpin" | "delete" => {
+            let Some(id) = args.get(1).map(|value| value.trim()) else {
+                sink.send_message(USAGE);
+                return CommandResult::Usage(USAGE.to_owned());
+            };
+            if id.is_empty() {
+                sink.send_message(USAGE);
+                return CommandResult::Usage(USAGE.to_owned());
+            }
+            let store = ScopedConfigStore::new(server.config(), PLUGIN_NAME);
+            match action.as_str() {
+                "pin" => match service.pin(&store, id) {
+                    Ok(PinOutcome::Pinned) => {
+                        sink.send_message(&format!("Pinned backup {id}."));
+                        CommandResult::Ok(Some(id.to_owned()))
+                    }
+                    Ok(PinOutcome::AlreadyPinned) => {
+                        sink.send_message(&format!("Backup {id} is already pinned."));
+                        CommandResult::Ok(None)
+                    }
+                    Ok(PinOutcome::NotFound) => {
+                        sink.send_message(&format!("Backup '{id}' not found."));
+                        CommandResult::Error("not found".to_owned())
+                    }
+                    Err(err) => {
+                        sink.send_message(&format!("Failed to pin backup {id}: {err}"));
+                        CommandResult::Error(err.to_string())
+                    }
+                },
+                "unpin" => match service.unpin(&store, id) {
+                    Ok(UnpinOutcome::Unpinned) => {
+                        sink.send_message(&format!("Unpinned backup {id}."));
+                        CommandResult::Ok(Some(id.to_owned()))
+                    }
+                    Ok(UnpinOutcome::NotPinned) => {
+                        sink.send_message(&format!("Backup {id} is not pinned."));
+                        CommandResult::Ok(None)
+                    }
+                    Ok(UnpinOutcome::NotFound) => {
+                        sink.send_message(&format!("Backup '{id}' not found."));
+                        CommandResult::Error("not found".to_owned())
+                    }
+                    Err(err) => {
+                        sink.send_message(&format!("Failed to unpin backup {id}: {err}"));
+                        CommandResult::Error(err.to_string())
+                    }
+                },
+                _ => match service.delete(&store, id) {
+                    Ok(DeleteOutcome::Deleted(record)) => {
+                        sink.send_message(&format!("Deleted backup {}.", record.id));
+                        CommandResult::Ok(Some(record.id))
+                    }
+                    Ok(DeleteOutcome::Pinned) => {
+                        sink.send_message(&format!(
+                            "Backup {id} is pinned; unpin it before deleting."
+                        ));
+                        CommandResult::Denied("pinned".to_owned())
+                    }
+                    Ok(DeleteOutcome::NotFound) => {
+                        sink.send_message(&format!("Backup '{id}' not found."));
+                        CommandResult::Error("not found".to_owned())
+                    }
+                    Err(err) => {
+                        sink.send_message(&format!("Failed to delete backup {id}: {err}"));
+                        CommandResult::Error(err.to_string())
+                    }
+                },
+            }
+        }
+        "reload" => {
+            let loaded = {
+                let store = ScopedConfigStore::new(server.config(), PLUGIN_NAME);
+                service.reload_config(&store)
+            };
+            match loaded {
+                Ok(config) => {
+                    if let Err(err) = service.reschedule(server, PLUGIN_NAME) {
+                        sink.send_message(&format!(
+                            "Reloaded configuration but failed to reschedule backups: {err}"
+                        ));
+                        return CommandResult::Error(err.to_string());
+                    }
+                    sink.send_message(&format!(
+                        "Reloaded backup configuration (interval_ticks={}, max_backups={}, alerts={}).",
+                        config.interval_ticks, config.max_backups, config.broadcast_alerts
+                    ));
+                    CommandResult::Ok(None)
+                }
+                Err(err) => {
+                    sink.send_message(&format!("Failed to reload backup configuration: {err}"));
+                    CommandResult::Error(err.to_string())
+                }
+            }
+        }
+        other => {
+            sink.send_message(&format!("Unknown backup action '{other}'. {USAGE}"));
+            CommandResult::Usage(USAGE.to_owned())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_lists_all_actions() {
+        for action in ["now", "list", "pin", "unpin", "delete", "status", "reload"] {
+            assert!(USAGE.contains(action));
+        }
+    }
+}
