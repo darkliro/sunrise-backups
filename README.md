@@ -7,7 +7,7 @@ nightly server deployments.
 ## Clean-room notice
 
 This project is an independent clean-room Rust implementation targeting the
-Sunrise SDK 8.1.2 API. It contains zero upstream Java code and does not copy,
+Sunrise SDK 8.2.0 API. It contains zero upstream Java code and does not copy,
 link, or depend on any upstream Java plugin or Bukkit/Paper classes.
 
 ## What it does
@@ -15,38 +15,47 @@ link, or depend on any upstream Java plugin or Bukkit/Paper classes.
 - Periodic snapshots driven by Folia's `GlobalRegionScheduler::run_at_fixed_rate`.
 - Configurable `BackupConfig { interval_ticks, max_backups, broadcast_alerts,
   worlds, backup_label_prefix }`, persisted through `ConfigStore`.
-- Real per-snapshot bundles written through `ConfigStore::save_raw` at
-  `snapshots/<id>.json`: each bundle embeds world metadata, the active
-  `BackupConfig`, the serialized payload byte length and its SHA-256 digest.
-  `size_bytes` is the actual written bundle length, and write failures are
-  recorded as `failed` instead of fabricating an estimate. Because the SDK does
-  not expose raw world-region filesystem paths to plugins, the bundle is a
-  `ConfigStore`-backed snapshot record rather than a tar/zip of region files.
-- A manifest ledger (`BackupRecord { id, label, created_at_ms, worlds,
-  size_bytes, status }`) stored as `manifest.json` through
-  `ConfigStore::save_raw`, with wall-clock UNIX epoch timestamps that stay
-  monotonic across restarts. Scheduled archival and manifest persistence run
-  off the Folia tick thread via the async scheduler.
-- `/backup` requires the `sunrise.backups.admin` permission.
-- Retention/rotation: oldest unpinned snapshots are pruned beyond
-  `max_backups`; pinning protects a snapshot from automatic rotation.
+- Real quiesced `.tar.gz` world snapshots through the SDK 8.2
+  `WorldSnapshotHost` capability. Each backup queues one `SnapshotRequest` per
+  target world and polls `take_snapshot_results` on a 20-tick cadence and from
+  command handlers.
+- Snapshot artifacts are verified before being recorded: the host SHA-256
+  checksum must be present and valid, and the archive is re-hashed when it is
+  visible under the server data directory.
+- Save-epoch busy results (`SnapshotError::Busy`) are retried up to three times
+  before the backup is marked failed. Queue, I/O, corruption, cancellation and
+  retry failures are recorded on the backup record and broadcast when alerts are
+  enabled.
+- A `ManifestLedger` v2 (stored as `manifest.json` through
+  `ConfigStore::save_raw`) tracks `Pending`, `Completed` and `Failed` records,
+  per-world archive paths, sizes, SHA-256 checksums and host job ids. Existing
+  v1 manifests are upgraded on load, and pending records left by a crash are
+  marked failed on reload.
+- Retention/rotation: oldest unpinned completed/failed backups are pruned beyond
+  `max_backups`, removing their host archives through
+  `WorldSnapshotHost::remove_snapshot_archive`. Pending backups are never pruned;
+  pinning protects a backup from automatic rotation.
 - Pre- and post-backup `server.broadcast(...)` alerts.
 - `BackupService` is registered in the host `ServiceRegistry` for other plugins
-  to inspect and trigger backups.
+  to inspect and trigger backups, and exposes a `sunrise-backups` admin console
+  `PanelDescriptor` (`panel_descriptor`) with status metrics, history table,
+  recent log lines and declared panel actions.
 
 ## Commands
 
+Requires the `sunrise.backups.admin` permission; alias `/backups`.
+
 | Command | Description |
 | --- | --- |
-| `/backup now [label]` | Create a snapshot immediately, optionally named. |
-| `/backup list` | List stored snapshots with pin markers. |
-| `/backup pin <id>` | Protect a snapshot from rotation. |
+| `/backup now [label]` | Queue a snapshot immediately, optionally named. |
+| `/backup list` | List stored snapshots with status, archive count and pin markers. |
+| `/backup pin <id>` | Protect a backup from rotation. |
 | `/backup unpin <id>` | Remove rotation protection. |
-| `/backup delete <id>` | Delete an unpinned snapshot. |
-| `/backup status` | Show schedule, retention, pin and latest-snapshot status. |
+| `/backup delete <id>` | Delete an unpinned backup and its host archives. |
+| `/backup status` | Show schedule, retention, pending state and latest snapshot. |
 | `/backup reload` | Reload `config.json` and reschedule the periodic task. |
 
-`/backup` has the alias `/backups`.
+Command usage strings follow the SDK `<name:kind>` / `[name:kind]` convention.
 
 ## Configuration
 
@@ -64,7 +73,7 @@ On first enable the plugin writes `config.json` in its data directory:
 
 `interval_ticks` must be at least `1200` (60 seconds). An empty `worlds` list
 snapshots every world reported by the server, falling back to `world` when the
-host reports none. The manifest ledger is persisted as `manifest.json`.
+host reports none.
 
 ## Quick start
 

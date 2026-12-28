@@ -1,96 +1,154 @@
-use serde::{Deserialize, Serialize};
-use sunrise_plugin_sdk::error::{SdkError, SdkResult};
+use std::path::Path;
 
-use crate::config::BackupConfig;
+use sunrise_plugin_sdk::world_snapshot::{SnapshotArtifact, SnapshotFormat};
+
 use crate::sha256::sha256_hex;
 
-pub const SNAPSHOT_VERSION: u32 = 1;
+pub const SNAPSHOT_FORMAT: SnapshotFormat = SnapshotFormat::TarGz;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorldMetadata {
-    pub name: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SnapshotPayload {
-    pub version: u32,
-    pub world_count: usize,
-    pub worlds: Vec<WorldMetadata>,
-    pub config: BackupConfig,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SnapshotBundle {
-    pub version: u32,
-    pub id: String,
-    pub label: String,
-    pub created_at_ms: u64,
-    pub sha256: String,
-    pub payload_bytes: u64,
-    pub payload: SnapshotPayload,
+#[must_use]
+pub fn archive_path(backup_id: &str, index: usize, world: &str) -> String {
+    format!(
+        "{backup_id}/{:02}-{}.tar.gz",
+        index + 1,
+        sanitize_component(world)
+    )
 }
 
 #[must_use]
-pub fn snapshot_path(id: &str) -> String {
-    format!("snapshots/{id}.json")
+pub fn sanitize_component(world: &str) -> String {
+    let cleaned: String = world
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "world".to_owned()
+    } else {
+        cleaned
+    }
 }
 
-pub fn build_snapshot_bundle(
-    id: &str,
-    label: &str,
-    created_at_ms: u64,
-    worlds: &[String],
-    config: &BackupConfig,
-) -> SdkResult<String> {
-    let payload = SnapshotPayload {
-        version: SNAPSHOT_VERSION,
-        world_count: worlds.len(),
-        worlds: worlds
-            .iter()
-            .map(|name| WorldMetadata { name: name.clone() })
-            .collect(),
-        config: config.clone(),
-    };
-    let payload_json = serde_json::to_vec(&payload).map_err(|err| {
-        SdkError::ConfigError(format!("failed to serialize snapshot payload: {err}"))
-    })?;
-    let sha256 = sha256_hex(&payload_json);
-    let payload_bytes = u64::try_from(payload_json.len()).unwrap_or(u64::MAX);
-    let bundle = SnapshotBundle {
-        version: SNAPSHOT_VERSION,
-        id: id.to_owned(),
-        label: label.to_owned(),
-        created_at_ms,
-        sha256,
-        payload_bytes,
-        payload,
-    };
-    serde_json::to_string_pretty(&bundle)
-        .map_err(|err| SdkError::ConfigError(format!("failed to serialize snapshot bundle: {err}")))
+#[must_use]
+pub fn is_sha256_hex(checksum: &str) -> bool {
+    checksum.len() == 64 && checksum.chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
+/// Validates the host-reported SHA-256 and re-hashes the archive when it is visible under `data_dir`.
+pub fn verify_artifact(
+    artifact: &SnapshotArtifact,
+    data_dir: Option<&Path>,
+) -> Result<String, String> {
+    let checksum = artifact
+        .checksum
+        .as_deref()
+        .ok_or_else(|| "snapshot artifact is missing a SHA-256 checksum".to_owned())?;
+    if !is_sha256_hex(checksum) {
+        return Err(format!(
+            "snapshot artifact checksum is not SHA-256 hex: {checksum}"
+        ));
+    }
+    if artifact.size_bytes == 0 {
+        return Err("snapshot artifact is empty".to_owned());
+    }
+    if let Some(root) = data_dir {
+        let candidate = root.join("snapshots").join(&artifact.path);
+        if candidate.is_file() {
+            let bytes = std::fs::read(&candidate)
+                .map_err(|err| format!("failed to read snapshot archive: {err}"))?;
+            let actual = sha256_hex(&bytes);
+            if !actual.eq_ignore_ascii_case(checksum) {
+                return Err(format!(
+                    "snapshot checksum mismatch: expected {checksum}, got {actual}"
+                ));
+            }
+            let actual_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            if actual_size != artifact.size_bytes {
+                return Err(format!(
+                    "snapshot size mismatch: expected {}, got {actual_size}",
+                    artifact.size_bytes
+                ));
+            }
+        }
+    }
+    Ok(checksum.to_ascii_lowercase())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sunrise_plugin_sdk::identity::WorldId;
+    use sunrise_plugin_sdk::world_snapshot::SnapshotJobId;
+
+    fn artifact(path: &str, size: u64, checksum: Option<&str>) -> Option<SnapshotArtifact> {
+        let world = WorldId::new("world").ok()?;
+        let mut artifact = SnapshotArtifact::new(
+            SnapshotJobId::new(1),
+            world,
+            path,
+            SnapshotFormat::TarGz,
+            size,
+        );
+        if let Some(checksum) = checksum {
+            artifact = artifact.with_checksum(checksum);
+        }
+        Some(artifact)
+    }
 
     #[test]
-    fn bundle_hashes_the_serialized_payload() {
-        let config = BackupConfig::default();
-        let worlds = vec!["world".to_owned(), "nether".to_owned()];
-        let raw = build_snapshot_bundle("bk-000001", "test", 1234, &worlds, &config);
-        let Ok(raw) = raw else {
-            panic!("bundle should serialize");
+    fn archive_paths_are_bounded_per_backup_and_world() {
+        assert_eq!(
+            archive_path("bk-000001", 0, "world"),
+            "bk-000001/01-world.tar.gz"
+        );
+        assert_eq!(
+            archive_path("bk-000002", 1, "../nether"),
+            "bk-000002/02-___nether.tar.gz"
+        );
+    }
+
+    #[test]
+    fn checksum_shape_and_size_are_enforced() {
+        let valid = "a".repeat(64);
+        let Some(ok) = artifact("bk/01-world.tar.gz", 12, Some(&valid)) else {
+            panic!("artifact should build");
         };
-        let parsed = serde_json::from_str::<SnapshotBundle>(&raw);
-        let Ok(bundle) = parsed else {
-            panic!("bundle should parse");
+        assert_eq!(verify_artifact(&ok, None), Ok(valid));
+        let Some(missing) = artifact("bk/01-world.tar.gz", 12, None) else {
+            panic!("artifact should build");
         };
-        let payload_json = serde_json::to_vec(&bundle.payload).unwrap_or_default();
-        assert_eq!(bundle.sha256, sha256_hex(&payload_json));
-        assert_eq!(bundle.payload_bytes, payload_json.len() as u64);
-        assert_eq!(bundle.payload.world_count, 2);
-        assert_eq!(bundle.payload.worlds[0].name, "world");
-        assert_eq!(bundle.payload.config, config);
-        assert_eq!(snapshot_path("bk-000001"), "snapshots/bk-000001.json");
+        assert!(verify_artifact(&missing, None).is_err());
+        let Some(empty) = artifact("bk/01-world.tar.gz", 0, Some(&"a".repeat(64))) else {
+            panic!("artifact should build");
+        };
+        assert!(verify_artifact(&empty, None).is_err());
+    }
+
+    #[test]
+    fn on_disk_checksum_mismatch_is_rejected() {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-backups-verify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let target = dir.join("snapshots").join("bk").join("01-world.tar.gz");
+        if let Some(parent) = target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&target, b"real bytes");
+        let Some(mismatch) = artifact("bk/01-world.tar.gz", 10, Some(&"0".repeat(64))) else {
+            panic!("artifact should build");
+        };
+        assert!(verify_artifact(&mismatch, Some(&dir)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

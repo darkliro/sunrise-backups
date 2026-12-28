@@ -15,8 +15,7 @@ use crate::service::{BackupService, DeleteOutcome, PinOutcome, UnpinOutcome};
 
 pub const COMMAND_NAME: &str = "backup";
 pub const ADMIN_PERMISSION: &str = "sunrise.backups.admin";
-const USAGE: &str =
-    "Usage: /backup <now [label]|list|pin <id>|unpin <id>|delete <id>|status|reload>";
+const USAGE: &str = "Usage: /backup <action:action> [argument:value] - actions: now, list, pin, unpin, delete, status, reload";
 
 pub fn register_commands(
     ctx: &mut PluginContext<'_>,
@@ -47,6 +46,9 @@ fn handle_command(
     server: &mut dyn ServerContext,
     sink: &mut dyn MessageSink,
 ) -> CommandResult {
+    if let Err(err) = service.poll_snapshots(server, PLUGIN_NAME) {
+        sink.send_message(&format!("Warning: snapshot polling failed: {err}"));
+    }
     let args = command_ctx.args;
     let action = args
         .first()
@@ -60,9 +62,10 @@ fn handle_command(
         "status" => {
             let status = service.status();
             sink.send_message(&format!(
-                "Backups: {} stored, {} pinned, max_backups={}, interval_ticks={}, scheduled={}, alerts={}, worlds={}",
+                "Backups: {} stored, {} pinned, {} pending, max_backups={}, interval_ticks={}, scheduled={}, alerts={}, worlds={}",
                 status.total_records,
                 status.pinned_records,
+                status.pending_records,
                 status.config.max_backups,
                 status.config.interval_ticks,
                 status.scheduled,
@@ -75,8 +78,13 @@ fn handle_command(
             ));
             if let Some(latest) = status.latest {
                 sink.send_message(&format!(
-                    "Latest: {} ({}, {}, {} bytes, {})",
-                    latest.id, latest.label, latest.status, latest.size_bytes, latest.created_at_ms
+                    "Latest: {} ({}, {}, {} bytes, {}, worlds={})",
+                    latest.id,
+                    latest.label,
+                    latest.status,
+                    latest.size_bytes,
+                    latest.created_at_ms,
+                    latest.worlds.join(",")
                 ));
             } else {
                 sink.send_message("Latest: none");
@@ -97,13 +105,14 @@ fn handle_command(
                         ""
                     };
                     sink.send_message(&format!(
-                        "{} {} {} {} bytes {} worlds={}{}",
+                        "{} {} {} {} bytes {} worlds={} archives={}{}",
                         record.id,
                         record.label,
                         record.status,
                         record.size_bytes,
                         record.created_at_ms,
                         record.worlds.join(","),
+                        record.archives.len(),
                         marker
                     ));
                 }
@@ -137,10 +146,22 @@ fn handle_command(
                     sink.send_message(&message);
                     CommandResult::Ok(Some(outcome.record.id))
                 }
+                Ok(outcome) if outcome.record.status == BackupStatus::Pending => {
+                    sink.send_message(&format!(
+                        "Queued backup {} ({}) for {} world(s); {} records tracked.",
+                        outcome.record.id,
+                        outcome.record.label,
+                        outcome.record.worlds.len(),
+                        outcome.total_records
+                    ));
+                    CommandResult::Ok(Some(outcome.record.id))
+                }
                 Ok(outcome) => {
                     sink.send_message(&format!(
-                        "Backup {} failed; recorded with status {}.",
-                        outcome.record.id, outcome.record.status
+                        "Backup {} failed ({}); recorded with status {}.",
+                        outcome.record.id,
+                        outcome.record.error.as_deref().unwrap_or("failed"),
+                        outcome.record.status
                     ));
                     CommandResult::Error(format!("backup {} failed", outcome.record.id))
                 }
@@ -159,45 +180,48 @@ fn handle_command(
                 sink.send_message(USAGE);
                 return CommandResult::Usage(USAGE.to_owned());
             }
-            let store = ScopedConfigStore::new(server.config(), PLUGIN_NAME);
             match action.as_str() {
-                "pin" => match service.pin(&store, id) {
-                    Ok(PinOutcome::Pinned) => {
-                        sink.send_message(&format!("Pinned backup {id}."));
-                        CommandResult::Ok(Some(id.to_owned()))
+                "pin" => {
+                    match service.pin(&ScopedConfigStore::new(server.config(), PLUGIN_NAME), id) {
+                        Ok(PinOutcome::Pinned) => {
+                            sink.send_message(&format!("Pinned backup {id}."));
+                            CommandResult::Ok(Some(id.to_owned()))
+                        }
+                        Ok(PinOutcome::AlreadyPinned) => {
+                            sink.send_message(&format!("Backup {id} is already pinned."));
+                            CommandResult::Ok(None)
+                        }
+                        Ok(PinOutcome::NotFound) => {
+                            sink.send_message(&format!("Backup '{id}' not found."));
+                            CommandResult::Error("not found".to_owned())
+                        }
+                        Err(err) => {
+                            sink.send_message(&format!("Failed to pin backup {id}: {err}"));
+                            CommandResult::Error(err.to_string())
+                        }
                     }
-                    Ok(PinOutcome::AlreadyPinned) => {
-                        sink.send_message(&format!("Backup {id} is already pinned."));
-                        CommandResult::Ok(None)
+                }
+                "unpin" => {
+                    match service.unpin(&ScopedConfigStore::new(server.config(), PLUGIN_NAME), id) {
+                        Ok(UnpinOutcome::Unpinned) => {
+                            sink.send_message(&format!("Unpinned backup {id}."));
+                            CommandResult::Ok(Some(id.to_owned()))
+                        }
+                        Ok(UnpinOutcome::NotPinned) => {
+                            sink.send_message(&format!("Backup {id} is not pinned."));
+                            CommandResult::Ok(None)
+                        }
+                        Ok(UnpinOutcome::NotFound) => {
+                            sink.send_message(&format!("Backup '{id}' not found."));
+                            CommandResult::Error("not found".to_owned())
+                        }
+                        Err(err) => {
+                            sink.send_message(&format!("Failed to unpin backup {id}: {err}"));
+                            CommandResult::Error(err.to_string())
+                        }
                     }
-                    Ok(PinOutcome::NotFound) => {
-                        sink.send_message(&format!("Backup '{id}' not found."));
-                        CommandResult::Error("not found".to_owned())
-                    }
-                    Err(err) => {
-                        sink.send_message(&format!("Failed to pin backup {id}: {err}"));
-                        CommandResult::Error(err.to_string())
-                    }
-                },
-                "unpin" => match service.unpin(&store, id) {
-                    Ok(UnpinOutcome::Unpinned) => {
-                        sink.send_message(&format!("Unpinned backup {id}."));
-                        CommandResult::Ok(Some(id.to_owned()))
-                    }
-                    Ok(UnpinOutcome::NotPinned) => {
-                        sink.send_message(&format!("Backup {id} is not pinned."));
-                        CommandResult::Ok(None)
-                    }
-                    Ok(UnpinOutcome::NotFound) => {
-                        sink.send_message(&format!("Backup '{id}' not found."));
-                        CommandResult::Error("not found".to_owned())
-                    }
-                    Err(err) => {
-                        sink.send_message(&format!("Failed to unpin backup {id}: {err}"));
-                        CommandResult::Error(err.to_string())
-                    }
-                },
-                _ => match service.delete(&store, id) {
+                }
+                _ => match service.delete(server, id, PLUGIN_NAME) {
                     Ok(DeleteOutcome::Deleted(record)) => {
                         sink.send_message(&format!("Deleted backup {}.", record.id));
                         CommandResult::Ok(Some(record.id))
@@ -260,5 +284,7 @@ mod tests {
         for action in ["now", "list", "pin", "unpin", "delete", "status", "reload"] {
             assert!(USAGE.contains(action));
         }
+        assert!(USAGE.contains("<action:action>"));
+        assert!(USAGE.contains("[argument:value]"));
     }
 }

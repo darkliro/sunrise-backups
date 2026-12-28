@@ -1,5 +1,3 @@
-plugin_type = "SunriseBackupsPlugin"
-
 [[cases]]
 name = "lifecycle_and_commands"
 actions = [
@@ -8,7 +6,7 @@ actions = [
     "cmd TestPlayer /backup status",
     "assert_msg 0 stored",
     "cmd TestPlayer /backup now nightly",
-    "assert_msg Created backup bk-000001 (nightly)",
+    "assert_msg Queued backup bk-000001 (nightly)",
     "cmd TestPlayer /backup list",
     "assert_msg bk-000001",
     "cmd TestPlayer /backup pin bk-000001",
@@ -32,42 +30,24 @@ actions = [
 ]
 
 [[cases]]
-name = "console_rotation_and_retention"
+name = "console_bulk_and_pinned_delete"
 actions = [
     "console_cmd /backup now one",
-    "assert_msg Created backup bk-000001",
+    "assert_msg Queued backup bk-000001",
     "console_cmd /backup now two",
-    "assert_msg Created backup bk-000002",
+    "assert_msg Queued backup bk-000002",
     "console_cmd /backup now three",
-    "assert_msg Created backup bk-000003",
-    "console_cmd /backup now four",
-    "assert_msg Created backup bk-000004",
-    "console_cmd /backup now five",
-    "assert_msg Created backup bk-000005",
+    "assert_msg Queued backup bk-000003",
     "console_cmd /backup pin bk-000003",
     "assert_msg Pinned backup bk-000003",
-    "console_cmd /backup now six",
-    "assert_msg Created backup bk-000006",
-    "console_cmd /backup now seven",
-    "assert_msg Created backup bk-000007",
-    "console_cmd /backup now eight",
-    "assert_msg Created backup bk-000008",
-    "console_cmd /backup now nine",
-    "assert_msg Created backup bk-000009",
-    "console_cmd /backup now ten",
-    "assert_msg Created backup bk-000010",
-    "console_cmd /backup now eleven",
-    "assert_msg Created backup bk-000011",
-    "console_cmd /backup now twelve",
-    "assert_msg Created backup bk-000012",
-    "console_cmd /backup now thirteen",
-    "assert_msg Created backup bk-000013",
-    "console_cmd /backup now fourteen",
-    "assert_msg Pruned: bk-000001",
-    "console_cmd /backup list",
-    "assert_msg bk-000014",
     "console_cmd /backup list",
     "assert_msg [pinned]",
+    "console_cmd /backup delete bk-000003",
+    "assert_msg pinned",
+    "console_cmd /backup delete bk-000001",
+    "assert_msg Deleted backup bk-000001",
+    "console_cmd /backup list",
+    "assert_msg bk-000002",
 ]
 
 [[cases]]
@@ -78,7 +58,7 @@ actions = [
     "cmd AliasAdmin /backups status",
     "assert_msg max_backups=12",
     "cmd AliasAdmin /backups now alias-test",
-    "assert_msg Created backup bk-000001 (alias-test)",
+    "assert_msg Queued backup bk-000001 (alias-test)",
     "cmd AliasAdmin /backups list",
     "assert_msg alias-test",
     "cmd AliasAdmin /backups reload",

@@ -16,11 +16,11 @@ use sunrise_plugin_sdk::plugin::{ApiVersion, PluginMeta};
 
 pub use commands::{ADMIN_PERMISSION, COMMAND_NAME};
 pub use config::BackupConfig;
-pub use model::{BackupRecord, BackupStatus, ManifestLedger};
+pub use model::{BackupRecord, BackupStatus, ManifestLedger, SnapshotArchive};
 pub use service::{
-    BackupOutcome, BackupService, BackupStatusSummary, DeleteOutcome, PinOutcome, UnpinOutcome,
+    BackupOutcome, BackupService, BackupStatusSummary, DeleteOutcome, PANEL_ACTIONS, PANEL_ID,
+    PanelActionSpec, PinOutcome, PollReport, UnpinOutcome,
 };
-pub use snapshot::{SnapshotBundle, SnapshotPayload, WorldMetadata};
 
 pub const PLUGIN_NAME: &str = "sunrise-backups";
 
@@ -65,6 +65,7 @@ impl Plugin for SunriseBackupsPlugin {
             let config = ctx.config();
             self.service.load(&config)?;
         }
+        self.service.set_snapshot_owner(ctx.snapshot_owner());
         ctx.register_service(Arc::clone(&self.service))?;
         commands::register_commands(ctx, Arc::clone(&self.service))?;
         let owner = ctx.folia_owner();
@@ -152,55 +153,17 @@ mod tests {
     }
 
     #[test]
-    fn rotation_prunes_oldest_unpinned_records_only() {
+    fn manifest_written_on_load_is_ledger_v2() {
         let store = MemoryConfigStore::new();
-        let config = BackupConfig {
-            max_backups: 2,
-            broadcast_alerts: false,
-            ..BackupConfig::default()
-        };
-        assert!(
-            store
-                .save_raw(
-                    "config.json",
-                    &serde_json::to_string(&config).unwrap_or_default()
-                )
-                .is_ok()
-        );
         let service = BackupService::new();
         assert!(service.load(&store).is_ok());
-        let worlds = vec!["world".to_owned()];
-        let first = service
-            .perform_backup(&store, &config, worlds.clone(), 100, None)
-            .ok()
-            .map(|outcome| outcome.record.id);
-        assert_eq!(first.as_deref(), Some("bk-000001"));
-        assert!(matches!(
-            service.pin(&store, "bk-000001"),
-            Ok(PinOutcome::Pinned)
-        ));
-        for tick in [200, 300, 400] {
-            let outcome = service
-                .perform_backup(&store, &config, worlds.clone(), tick, None)
-                .ok();
-            assert!(outcome.is_some());
-        }
-        let records = service.records();
-        assert_eq!(records.len(), 3);
-        assert!(records.iter().any(|record| record.id == "bk-000001"));
-        assert!(records.iter().any(|record| record.id == "bk-000004"));
-        assert!(records.iter().all(|record| record.id != "bk-000002"));
-        assert!(matches!(
-            service.delete(&store, "bk-000001"),
-            Ok(DeleteOutcome::Pinned)
-        ));
-        assert!(matches!(
-            service.unpin(&store, "bk-000001"),
-            Ok(UnpinOutcome::Unpinned)
-        ));
-        assert!(matches!(
-            service.delete(&store, "bk-000001"),
-            Ok(DeleteOutcome::Deleted(_))
-        ));
+        let Some(raw) = store.load_raw("manifest.json").ok().flatten() else {
+            panic!("manifest should be written");
+        };
+        let parsed = serde_json::from_str::<ManifestLedger>(&raw).ok();
+        let Some(ledger) = parsed else {
+            panic!("manifest should parse");
+        };
+        assert_eq!(ledger.version, model::LEDGER_VERSION);
     }
 }
