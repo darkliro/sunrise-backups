@@ -1,13 +1,15 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sunrise_backups::{
-    ADMIN_PERMISSION, BackupConfig, BackupRecord, BackupService, BackupStatus, SunriseBackupsPlugin,
+    ADMIN_PERMISSION, BackupConfig, BackupRecord, BackupService, BackupStatus, PANEL_ID,
+    SunriseBackupsPlugin, sha256::sha256_hex,
 };
 use sunrise_plugin_sdk::actor::{CommandActor, VecMessageSink};
 use sunrise_plugin_sdk::admin::{BanList, OperatorList, Whitelist};
+use sunrise_plugin_sdk::admin_panel::PanelAction;
 use sunrise_plugin_sdk::capabilities::BatchHost;
 use sunrise_plugin_sdk::chunk_world::ChunkWorldHost;
 use sunrise_plugin_sdk::command::{
@@ -620,6 +622,7 @@ fn scheduled_task_queues_backups_and_polling_completes_them() -> SdkResult<()> {
         broadcast_alerts: false,
         worlds: vec!["world".to_owned()],
         backup_label_prefix: "auto-".to_owned(),
+        ..BackupConfig::default()
     };
     store.save_raw(
         "config.json",
@@ -726,6 +729,224 @@ fn admin_panel_descriptor_is_available_through_service() -> SdkResult<()> {
     assert!(panel.widgets.len() >= 5);
     let actions = BackupService::panel_actions();
     assert!(actions.iter().any(|action| action.action == "refresh"));
+    manager.disable_plugin(sunrise_backups::PLUGIN_NAME, &mut host)?;
+    let _ = fs::remove_dir_all(&data_dir);
+    Ok(())
+}
+
+fn tar_entry(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut header = [0u8; 512];
+    header[..name.len()].copy_from_slice(name.as_bytes());
+    header[100..108].copy_from_slice(b"0000644\0");
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    let size = format!("{:011o}\0", data.len());
+    header[124..136].copy_from_slice(size.as_bytes());
+    header[136..148].copy_from_slice(b"00000000000\0");
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    header[148..156].copy_from_slice(b"        ");
+    let sum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+    let checksum = format!("{sum:06o}\0 ");
+    header[148..156].copy_from_slice(checksum.as_bytes());
+    let mut out = header.to_vec();
+    out.extend_from_slice(data);
+    let padding = (512 - (data.len() % 512)) % 512;
+    out.extend(std::iter::repeat_n(0u8, padding));
+    out
+}
+
+#[test]
+fn restore_rollback_and_panel_actions_are_confined() -> SdkResult<()> {
+    let data_dir = temp_data_dir("restore-command");
+    let _ = fs::remove_dir_all(&data_dir);
+    let plugin = SunriseBackupsPlugin::new();
+    let service = plugin.service();
+    let mut manager = PluginManager::new();
+    manager.register(Box::new(plugin))?;
+    let mut host = TestHost::new();
+    host.server_mut().server_mut().set_data_dir(&data_dir);
+
+    {
+        let store = ScopedConfigStore::new(
+            host.server().server().config(),
+            sunrise_backups::PLUGIN_NAME,
+        );
+        let config = BackupConfig {
+            broadcast_alerts: false,
+            exclude_paths: vec!["session.lock".to_owned()],
+            ..BackupConfig::default()
+        };
+        store.save_raw(
+            "config.json",
+            &serde_json::to_string(&config).unwrap_or_default(),
+        )?;
+    }
+    let mut tar = tar_entry("level.dat", b"level");
+    tar.extend(tar_entry("session.lock", b"lock"));
+    tar.extend(tar_entry("region/r.0.0.mca", b"region"));
+    tar.extend([0u8; 1024]);
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, &tar)
+        .map_err(|err| SdkError::PluginError(err.to_string()))?;
+    let archive_bytes = encoder
+        .finish()
+        .map_err(|err| SdkError::PluginError(err.to_string()))?;
+    let archive_path = data_dir.join("snapshots/bk-000001/01-world.tar.gz");
+    if let Some(parent) = archive_path.parent() {
+        fs::create_dir_all(parent).map_err(|err| SdkError::PluginError(err.to_string()))?;
+    }
+    fs::write(&archive_path, &archive_bytes)
+        .map_err(|err| SdkError::PluginError(err.to_string()))?;
+    let checksum = sha256_hex(&archive_bytes);
+    let record = BackupRecord {
+        id: "bk-000001".to_owned(),
+        label: "restore-me".to_owned(),
+        created_at_ms: 1,
+        worlds: vec!["world".to_owned()],
+        size_bytes: archive_bytes.len() as u64,
+        status: BackupStatus::Completed,
+        archives: vec![sunrise_backups::model::SnapshotArchive {
+            world: "world".to_owned(),
+            path: "bk-000001/01-world.tar.gz".to_owned(),
+            size_bytes: archive_bytes.len() as u64,
+            sha256: checksum,
+            job_id: Some(1),
+        }],
+        error: None,
+    };
+    let ledger = serde_json::json!({
+        "version": 2,
+        "next_sequence": 2,
+        "records": [record],
+        "pinned": []
+    });
+    {
+        let store = ScopedConfigStore::new(
+            host.server().server().config(),
+            sunrise_backups::PLUGIN_NAME,
+        );
+        store.save_raw("manifest.json", &ledger.to_string())?;
+    }
+    let existing_restore = data_dir.join("sunrise-backups/restore/bk-000001/world");
+    fs::create_dir_all(&existing_restore).map_err(|err| SdkError::PluginError(err.to_string()))?;
+    fs::write(existing_restore.join("old.txt"), b"old")
+        .map_err(|err| SdkError::PluginError(err.to_string()))?;
+    manager.enable_all(&mut host)?;
+
+    let (result, messages) = dispatch(&mut host, "/backup restore bk-000001");
+    assert!(result.is_ok(), "{messages:?}");
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.contains("Restored backup bk-000001")),
+        "{messages:?}"
+    );
+    let restored = data_dir.join("sunrise-backups/restore/bk-000001/world");
+    let Ok(level) = fs::read(restored.join("level.dat")) else {
+        panic!("restored level.dat missing");
+    };
+    assert_eq!(level, b"level");
+    let Ok(region) = fs::read(restored.join("region/r.0.0.mca")) else {
+        panic!("restored region file missing");
+    };
+    assert_eq!(region, b"region");
+    assert!(!restored.join("session.lock").exists());
+    assert!(!restored.join("old.txt").exists());
+
+    let panel = service.panel_descriptor();
+    let action = PanelAction::new(PANEL_ID, "rollback", panel.revision)
+        .with_payload("backup_id", "bk-000001");
+    let outcome = service
+        .apply_panel_action(&mut host, sunrise_backups::PLUGIN_NAME, &action)
+        .map_err(|err| SdkError::PluginError(err.to_string()))?;
+    assert!(outcome.contains("rolled back"), "{outcome}");
+    assert!(restored.join("old.txt").exists());
+    assert!(!restored.join("level.dat").exists());
+
+    let refresh = PanelAction::new(PANEL_ID, "refresh", panel.revision);
+    let summary = service
+        .apply_panel_action(&mut host, sunrise_backups::PLUGIN_NAME, &refresh)
+        .map_err(|err| SdkError::PluginError(err.to_string()))?;
+    assert!(summary.contains("1 stored"), "{summary}");
+    let now = PanelAction::new(PANEL_ID, "now", panel.revision);
+    let queued = service
+        .apply_panel_action(&mut host, sunrise_backups::PLUGIN_NAME, &now)
+        .map_err(|err| SdkError::PluginError(err.to_string()))?;
+    assert!(queued.contains("queued backup"), "{queued}");
+
+    manager.disable_plugin(sunrise_backups::PLUGIN_NAME, &mut host)?;
+    let _ = fs::remove_dir_all(&data_dir);
+    Ok(())
+}
+
+#[test]
+fn exclusions_and_per_world_schedules_split_backups() -> SdkResult<()> {
+    let data_dir = temp_data_dir("schedule-exclusions");
+    let plugin = SunriseBackupsPlugin::new();
+    let service = plugin.service();
+    let mut manager = PluginManager::new();
+    manager.register(Box::new(plugin))?;
+    let mut host = TestHost::new();
+    host.server_mut().server_mut().set_data_dir(&data_dir);
+    manager.enable_all(&mut host)?;
+
+    let mut schedules = BTreeMap::new();
+    schedules.insert("nether".to_owned(), 1_200);
+    let config = BackupConfig {
+        interval_ticks: 3_600,
+        broadcast_alerts: false,
+        worlds: vec!["world".to_owned(), "nether".to_owned(), "secret".to_owned()],
+        exclude_worlds: vec!["secret".to_owned()],
+        world_schedules: schedules,
+        ..BackupConfig::default()
+    };
+    {
+        let store = ScopedConfigStore::new(
+            host.server().server().config(),
+            sunrise_backups::PLUGIN_NAME,
+        );
+        store.save_raw(
+            "config.json",
+            &serde_json::to_string(&config).unwrap_or_default(),
+        )?;
+    }
+    let (result, _) = dispatch(&mut host, "/backup reload");
+    assert!(result.is_ok());
+
+    let (result, _) = dispatch(&mut host, "/backup now manual");
+    assert!(result.is_ok());
+    let Some(manual) = service.records().last().cloned() else {
+        panic!("manual backup record missing");
+    };
+    assert_eq!(manual.worlds, vec!["world".to_owned(), "nether".to_owned()]);
+
+    host.advance_folia(1_200);
+    let records = service.records();
+    let nether_backup = records
+        .iter()
+        .find(|record| record.worlds == vec!["nether".to_owned()]);
+    assert!(
+        nether_backup.is_some(),
+        "per-world schedule should queue nether: {records:?}"
+    );
+    host.advance_folia(2_400);
+    let records = service.records();
+    let global_backup = records
+        .iter()
+        .find(|record| record.worlds == vec!["world".to_owned()]);
+    assert!(
+        global_backup.is_some(),
+        "global schedule should queue only world: {records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .all(|record| !record.worlds.iter().any(|world| world == "secret")),
+        "excluded world must never be backed up: {records:?}"
+    );
+
     manager.disable_plugin(sunrise_backups::PLUGIN_NAME, &mut host)?;
     let _ = fs::remove_dir_all(&data_dir);
     Ok(())

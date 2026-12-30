@@ -36,6 +36,11 @@ link, or depend on any upstream Java plugin or Bukkit/Paper classes.
   `WorldSnapshotHost::remove_snapshot_archive`. Pending backups are never pruned;
   pinning protects a backup from automatic rotation.
 - Pre- and post-backup `server.broadcast(...)` alerts.
+- Confined restore and rollback: completed tar.gz archives are checksum-verified,
+  safely extracted into `sunrise-backups/restore/<id>/<world>` with traversal and
+  link rejection, `exclude_paths` glob exclusions, staged swaps and a rollback
+  copy. `world_schedules` overrides the global interval per world, and
+  `exclude_worlds` removes worlds from every backup.
 - `BackupService` is registered in the host `ServiceRegistry` for other plugins
   to inspect and trigger backups, and exposes a `sunrise-backups` admin console
   `PanelDescriptor` (`panel_descriptor`) with status metrics, history table,
@@ -53,6 +58,8 @@ Requires the `sunrise.backups.admin` permission; alias `/backups`.
 | `/backup unpin <id>` | Remove rotation protection. |
 | `/backup delete <id>` | Delete an unpinned backup and its host archives. |
 | `/backup status` | Show schedule, retention, pending state and latest snapshot. |
+| `/backup restore <id>` | Restore a completed backup into the confined restore directory. |
+| `/backup rollback <id>` | Roll back the most recent restore of a backup. |
 | `/backup reload` | Reload `config.json` and reschedule the periodic task. |
 
 Command usage strings follow the SDK `<name:kind>` / `[name:kind]` convention.
@@ -67,7 +74,10 @@ On first enable the plugin writes `config.json` in its data directory:
   "max_backups": 12,
   "broadcast_alerts": true,
   "worlds": [],
-  "backup_label_prefix": "backup-"
+  "backup_label_prefix": "backup-",
+  "exclude_worlds": [],
+  "exclude_paths": [],
+  "world_schedules": {}
 }
 ```
 

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use sunrise_plugin_sdk::error::{SdkError, SdkResult};
 
@@ -16,6 +18,15 @@ pub struct BackupConfig {
     pub broadcast_alerts: bool,
     pub worlds: Vec<String>,
     pub backup_label_prefix: String,
+    /// Worlds excluded from every backup (global and per-world schedules).
+    #[serde(default)]
+    pub exclude_worlds: Vec<String>,
+    /// Relative path glob patterns skipped during restore extraction.
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
+    /// Per-world schedule overrides in ticks; these worlds no longer follow the global interval.
+    #[serde(default)]
+    pub world_schedules: BTreeMap<String, u64>,
 }
 
 impl Default for BackupConfig {
@@ -26,6 +37,9 @@ impl Default for BackupConfig {
             broadcast_alerts: true,
             worlds: Vec::new(),
             backup_label_prefix: DEFAULT_LABEL_PREFIX.to_owned(),
+            exclude_worlds: Vec::new(),
+            exclude_paths: Vec::new(),
+            world_schedules: BTreeMap::new(),
         }
     }
 }
@@ -51,6 +65,32 @@ impl BackupConfig {
             return Err(SdkError::ConfigError(
                 "worlds must not contain empty names".to_owned(),
             ));
+        }
+        if self
+            .exclude_worlds
+            .iter()
+            .any(|world| world.trim().is_empty())
+        {
+            return Err(SdkError::ConfigError(
+                "exclude_worlds must not contain empty names".to_owned(),
+            ));
+        }
+        if self.exclude_paths.iter().any(|path| path.trim().is_empty()) {
+            return Err(SdkError::ConfigError(
+                "exclude_paths must not contain empty patterns".to_owned(),
+            ));
+        }
+        for (world, interval) in &self.world_schedules {
+            if world.trim().is_empty() {
+                return Err(SdkError::ConfigError(
+                    "world_schedules must not contain empty world names".to_owned(),
+                ));
+            }
+            if *interval < MIN_INTERVAL_TICKS {
+                return Err(SdkError::ConfigError(format!(
+                    "world_schedules[{world}] must be at least {MIN_INTERVAL_TICKS} (60 seconds)"
+                )));
+            }
         }
         Ok(())
     }

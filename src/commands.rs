@@ -11,11 +11,13 @@ use sunrise_plugin_sdk::server::ServerContext;
 
 use crate::PLUGIN_NAME;
 use crate::model::BackupStatus;
-use crate::service::{BackupService, DeleteOutcome, PinOutcome, UnpinOutcome};
+use crate::service::{
+    BackupService, DeleteOutcome, PinOutcome, RestoreResult, RollbackResult, UnpinOutcome,
+};
 
 pub const COMMAND_NAME: &str = "backup";
 pub const ADMIN_PERMISSION: &str = "sunrise.backups.admin";
-const USAGE: &str = "Usage: /backup <action:action> [argument:value] - actions: now, list, pin, unpin, delete, status, reload";
+const USAGE: &str = "Usage: /backup <action:action> [argument:value] - actions: now, list, pin, unpin, delete, restore, rollback, status, reload";
 
 pub fn register_commands(
     ctx: &mut PluginContext<'_>,
@@ -26,10 +28,9 @@ pub fn register_commands(
         .permission(ADMIN_PERMISSION)
         .description("Manage scheduled server backups")
         .usage(USAGE)
-        .arg(
-            ArgSpec::optional("action")
-                .with_suggestions(["now", "list", "pin", "unpin", "delete", "status", "reload"]),
-        )
+        .arg(ArgSpec::optional("action").with_suggestions([
+            "now", "list", "pin", "unpin", "delete", "restore", "rollback", "status", "reload",
+        ]))
         .arg(ArgSpec::optional("argument").with_type(ArgumentType::GreedyString));
     ctx.register_command(
         spec,
@@ -243,6 +244,68 @@ fn handle_command(
                 },
             }
         }
+        "restore" | "rollback" => {
+            let Some(id) = args.get(1).map(|value| value.trim()) else {
+                sink.send_message(USAGE);
+                return CommandResult::Usage(USAGE.to_owned());
+            };
+            if id.is_empty() {
+                sink.send_message(USAGE);
+                return CommandResult::Usage(USAGE.to_owned());
+            }
+            if action == "restore" {
+                match service.restore(server, id) {
+                    Ok(RestoreResult::Restored(outcome)) => {
+                        sink.send_message(&format!(
+                            "Restored backup {} ({} world(s), {} file(s), {} bytes, {} excluded).",
+                            outcome.backup_id,
+                            outcome.worlds.len(),
+                            outcome.files,
+                            outcome.bytes,
+                            outcome.skipped
+                        ));
+                        CommandResult::Ok(Some(outcome.backup_id))
+                    }
+                    Ok(RestoreResult::NotFound) => {
+                        sink.send_message(&format!("Backup '{id}' not found."));
+                        CommandResult::Error("not found".to_owned())
+                    }
+                    Ok(RestoreResult::NotCompleted) => {
+                        sink.send_message(&format!(
+                            "Backup {id} is not completed and cannot be restored."
+                        ));
+                        CommandResult::Error("not completed".to_owned())
+                    }
+                    Err(err) => {
+                        sink.send_message(&format!("Failed to restore backup {id}: {err}"));
+                        CommandResult::Error(err.to_string())
+                    }
+                }
+            } else {
+                match service.rollback(server, id) {
+                    Ok(RollbackResult::RolledBack(worlds)) => {
+                        sink.send_message(&format!(
+                            "Rolled back backup {id} ({} world(s): {}).",
+                            worlds.len(),
+                            worlds.join(",")
+                        ));
+                        CommandResult::Ok(Some(id.to_owned()))
+                    }
+                    Ok(RollbackResult::NotFound) => {
+                        sink.send_message(&format!("Backup '{id}' not found."));
+                        CommandResult::Error("not found".to_owned())
+                    }
+                    Ok(RollbackResult::Unavailable) => {
+                        sink.send_message(&format!("No rollback is available for backup {id}."));
+                        CommandResult::Error("no rollback".to_owned())
+                    }
+                    Err(err) => {
+                        sink.send_message(&format!("Failed to roll back backup {id}: {err}"));
+                        CommandResult::Error(err.to_string())
+                    }
+                }
+            }
+        }
         "reload" => {
             let loaded = {
                 let store = ScopedConfigStore::new(server.config(), PLUGIN_NAME);
@@ -281,7 +344,9 @@ mod tests {
 
     #[test]
     fn usage_lists_all_actions() {
-        for action in ["now", "list", "pin", "unpin", "delete", "status", "reload"] {
+        for action in [
+            "now", "list", "pin", "unpin", "delete", "restore", "rollback", "status", "reload",
+        ] {
             assert!(USAGE.contains(action));
         }
         assert!(USAGE.contains("<action:action>"));

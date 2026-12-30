@@ -4,6 +4,7 @@
 pub mod commands;
 pub mod config;
 pub mod model;
+pub mod restore;
 pub mod service;
 pub mod sha256;
 pub mod snapshot;
@@ -19,7 +20,7 @@ pub use config::BackupConfig;
 pub use model::{BackupRecord, BackupStatus, ManifestLedger, SnapshotArchive};
 pub use service::{
     BackupOutcome, BackupService, BackupStatusSummary, DeleteOutcome, PANEL_ACTIONS, PANEL_ID,
-    PanelActionSpec, PinOutcome, PollReport, UnpinOutcome,
+    PanelActionSpec, PinOutcome, PollReport, RestoreResult, RollbackResult, UnpinOutcome,
 };
 
 pub const PLUGIN_NAME: &str = "sunrise-backups";

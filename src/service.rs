@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sunrise_plugin_sdk::admin_panel::{EvidenceRef, PanelDescriptor, PanelWidget};
+use sunrise_plugin_sdk::admin_panel::{EvidenceRef, PanelAction, PanelDescriptor, PanelWidget};
 use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::config::{ConfigStore, ScopedConfigStore};
 use sunrise_plugin_sdk::error::{SdkError, SdkResult};
@@ -15,8 +15,9 @@ use sunrise_plugin_sdk::world_snapshot::{
     SnapshotResult, WorldSnapshotHost,
 };
 
-use crate::config::{BackupConfig, CONFIG_PATH, MANIFEST_PATH};
+use crate::config::{BackupConfig, CONFIG_PATH, MANIFEST_PATH, MIN_INTERVAL_TICKS};
 use crate::model::{BackupRecord, BackupStatus, ManifestLedger, SnapshotArchive};
+use crate::restore::{RestoreOutcome, restore_record, rollback_restore};
 use crate::snapshot::{SNAPSHOT_FORMAT, archive_path, verify_artifact};
 
 pub const PANEL_ID: &str = "sunrise-backups";
@@ -31,11 +32,16 @@ pub struct PanelActionSpec {
     pub payload: &'static str,
 }
 
-pub const PANEL_ACTIONS: [PanelActionSpec; 3] = [
+pub const PANEL_ACTIONS: [PanelActionSpec; 7] = [
     PanelActionSpec {
         action: "refresh",
         description: "Refresh the backup status and history panel",
         payload: "",
+    },
+    PanelActionSpec {
+        action: "now",
+        description: "Queue a backup immediately (optional label payload)",
+        payload: "label",
     },
     PanelActionSpec {
         action: "pin",
@@ -43,8 +49,23 @@ pub const PANEL_ACTIONS: [PanelActionSpec; 3] = [
         payload: "backup_id",
     },
     PanelActionSpec {
+        action: "unpin",
+        description: "Remove pin protection from a backup",
+        payload: "backup_id",
+    },
+    PanelActionSpec {
         action: "delete",
         description: "Delete an unpinned backup record and its archives",
+        payload: "backup_id",
+    },
+    PanelActionSpec {
+        action: "restore",
+        description: "Restore a completed backup into the confined restore directory",
+        payload: "backup_id",
+    },
+    PanelActionSpec {
+        action: "rollback",
+        description: "Roll back the most recent restore of a backup",
         payload: "backup_id",
     },
 ];
@@ -75,6 +96,20 @@ pub enum DeleteOutcome {
     Deleted(BackupRecord),
     Pinned,
     NotFound,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreResult {
+    Restored(RestoreOutcome),
+    NotFound,
+    NotCompleted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RollbackResult {
+    RolledBack(Vec<String>),
+    NotFound,
+    Unavailable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,6 +152,10 @@ struct ServiceState {
     last_timestamp_ms: u64,
     pending: BTreeMap<SnapshotJobId, PendingJob>,
     panel_revision: u64,
+    schedule_period: u64,
+    schedule_elapsed_ticks: u64,
+    next_global_due: u64,
+    next_world_due: BTreeMap<String, u64>,
 }
 
 pub struct BackupService {
@@ -143,6 +182,10 @@ impl BackupService {
                 last_timestamp_ms: 0,
                 pending: BTreeMap::new(),
                 panel_revision: 0,
+                schedule_period: 0,
+                schedule_elapsed_ticks: 0,
+                next_global_due: 0,
+                next_world_due: BTreeMap::new(),
             }),
         }
     }
@@ -151,6 +194,26 @@ impl BackupService {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn schedule_period(config: &BackupConfig) -> u64 {
+        config
+            .world_schedules
+            .values()
+            .copied()
+            .fold(config.interval_ticks.max(1), u64::min)
+    }
+
+    fn reset_schedule_locked(state: &mut ServiceState) {
+        state.schedule_period = Self::schedule_period(&state.config);
+        state.schedule_elapsed_ticks = 0;
+        state.next_global_due = state.config.interval_ticks.max(1);
+        state.next_world_due = state
+            .config
+            .world_schedules
+            .iter()
+            .map(|(world, interval)| (world.clone(), (*interval).max(MIN_INTERVAL_TICKS)))
+            .collect();
     }
 
     #[must_use]
@@ -282,6 +345,100 @@ impl BackupService {
         &PANEL_ACTIONS
     }
 
+    /// Executes a panel action submitted by the admin console.
+    pub fn apply_panel_action(
+        &self,
+        server: &mut dyn ServerContext,
+        plugin_name: &str,
+        action: &PanelAction,
+    ) -> SdkResult<String> {
+        match action.action.as_str() {
+            "refresh" | "status" => {
+                let status = self.status();
+                Ok(format!(
+                    "{} stored, {} pinned, {} pending, scheduled={}",
+                    status.total_records,
+                    status.pinned_records,
+                    status.pending_records,
+                    status.scheduled
+                ))
+            }
+            "now" => {
+                let label = action.payload.get("label").cloned();
+                let outcome = self.trigger_backup(server, plugin_name, label)?;
+                Ok(format!("queued backup {}", outcome.record.id))
+            }
+            "pin" | "unpin" | "delete" | "restore" | "rollback" => {
+                let Some(id) = action.payload.get("backup_id") else {
+                    return Err(SdkError::InvalidArgument(format!(
+                        "panel action '{}' requires backup_id",
+                        action.action
+                    )));
+                };
+                match action.action.as_str() {
+                    "pin" => {
+                        let store = ScopedConfigStore::new(server.config(), plugin_name);
+                        match self.pin(&store, id)? {
+                            PinOutcome::Pinned => Ok(format!("pinned {id}")),
+                            PinOutcome::AlreadyPinned => Ok(format!("{id} already pinned")),
+                            PinOutcome::NotFound => Err(SdkError::InvalidArgument(format!(
+                                "backup '{id}' not found"
+                            ))),
+                        }
+                    }
+                    "unpin" => {
+                        let store = ScopedConfigStore::new(server.config(), plugin_name);
+                        match self.unpin(&store, id)? {
+                            UnpinOutcome::Unpinned => Ok(format!("unpinned {id}")),
+                            UnpinOutcome::NotPinned => Ok(format!("{id} not pinned")),
+                            UnpinOutcome::NotFound => Err(SdkError::InvalidArgument(format!(
+                                "backup '{id}' not found"
+                            ))),
+                        }
+                    }
+                    "delete" => match self.delete(server, id, plugin_name)? {
+                        DeleteOutcome::Deleted(record) => Ok(format!("deleted {}", record.id)),
+                        DeleteOutcome::Pinned => Err(SdkError::PermissionDenied {
+                            node: format!("backup {id} is pinned"),
+                        }),
+                        DeleteOutcome::NotFound => Err(SdkError::InvalidArgument(format!(
+                            "backup '{id}' not found"
+                        ))),
+                    },
+                    "restore" => match self.restore(server, id)? {
+                        RestoreResult::Restored(outcome) => Ok(format!(
+                            "restored {} world(s), {} file(s), skipped {}",
+                            outcome.worlds.len(),
+                            outcome.files,
+                            outcome.skipped
+                        )),
+                        RestoreResult::NotFound => Err(SdkError::InvalidArgument(format!(
+                            "backup '{id}' not found"
+                        ))),
+                        RestoreResult::NotCompleted => Err(SdkError::InvalidArgument(format!(
+                            "backup '{id}' is not completed"
+                        ))),
+                    },
+                    "rollback" => match self.rollback(server, id)? {
+                        RollbackResult::RolledBack(worlds) => {
+                            Ok(format!("rolled back {} world(s)", worlds.len()))
+                        }
+                        RollbackResult::NotFound => Err(SdkError::InvalidArgument(format!(
+                            "backup '{id}' not found"
+                        ))),
+                        RollbackResult::Unavailable => Err(SdkError::InvalidArgument(format!(
+                            "no rollback is available for '{id}'"
+                        ))),
+                    },
+                    _ => unreachable!(),
+                }
+            }
+            other => Err(SdkError::InvalidArgument(format!(
+                "unsupported panel action '{other}'"
+            ))),
+        }
+    }
+
     pub fn set_snapshot_owner(&self, owner: SnapshotOwner) {
         self.lock().snapshot_owner = Some(owner);
     }
@@ -327,6 +484,7 @@ impl BackupService {
         state.last_timestamp_ms = last_timestamp_ms;
         state.pending.clear();
         state.panel_revision = state.panel_revision.saturating_add(1);
+        Self::reset_schedule_locked(&mut state);
         Ok(())
     }
 
@@ -343,6 +501,7 @@ impl BackupService {
         let mut state = self.lock();
         state.config = config.clone();
         state.panel_revision = state.panel_revision.saturating_add(1);
+        Self::reset_schedule_locked(&mut state);
         Ok(config)
     }
 
@@ -352,13 +511,17 @@ impl BackupService {
         server: &mut dyn ServerContext,
         plugin_name: &str,
     ) -> SdkResult<()> {
-        let interval = self.lock().config.interval_ticks;
+        let period = {
+            let mut state = self.lock();
+            Self::reset_schedule_locked(&mut state);
+            state.schedule_period.max(1)
+        };
         let service = Arc::clone(self);
         let plugin = plugin_name.to_owned();
         let task = server.global_scheduler_mut().run_at_fixed_rate(
             &owner,
-            interval,
-            interval,
+            period,
+            period,
             Box::new(move |server, _handle| {
                 service.run_scheduled_tick(server, &plugin);
             }),
@@ -421,7 +584,11 @@ impl BackupService {
         server: &mut dyn ServerContext,
         plugin_name: &str,
     ) -> SdkResult<()> {
-        let interval = self.lock().config.interval_ticks;
+        let period = {
+            let mut state = self.lock();
+            Self::reset_schedule_locked(&mut state);
+            state.schedule_period.max(1)
+        };
         let (owner, old_task) = {
             let state = self.lock();
             (state.owner.clone(), state.task)
@@ -440,8 +607,8 @@ impl BackupService {
         let plugin = plugin_name.to_owned();
         let task = server.global_scheduler_mut().run_at_fixed_rate(
             &owner,
-            interval,
-            interval,
+            period,
+            period,
             Box::new(move |server, _handle| {
                 service.run_scheduled_tick(server, &plugin);
             }),
@@ -451,11 +618,71 @@ impl BackupService {
     }
 
     fn run_scheduled_tick(self: &Arc<Self>, server: &mut dyn ServerContext, plugin_name: &str) {
-        if let Err(err) = self.trigger_backup(server, plugin_name, None) {
-            server.logger().warn(
-                crate::PLUGIN_NAME,
-                &format!("scheduled backup failed: {err}"),
-            );
+        let (global_due, due_worlds) = {
+            let mut state = self.lock();
+            let period = state.schedule_period.max(1);
+            state.schedule_elapsed_ticks = state.schedule_elapsed_ticks.saturating_add(period);
+            let elapsed = state.schedule_elapsed_ticks;
+            let global_due = elapsed >= state.next_global_due;
+            if global_due {
+                state.next_global_due = state
+                    .next_global_due
+                    .saturating_add(state.config.interval_ticks.max(1));
+            }
+            let keys: Vec<String> = state.config.world_schedules.keys().cloned().collect();
+            let mut due_worlds = Vec::new();
+            for world in keys {
+                let interval = state
+                    .config
+                    .world_schedules
+                    .get(&world)
+                    .copied()
+                    .unwrap_or(MIN_INTERVAL_TICKS)
+                    .max(MIN_INTERVAL_TICKS);
+                let due = state
+                    .next_world_due
+                    .get(&world)
+                    .copied()
+                    .unwrap_or(interval);
+                if elapsed >= due {
+                    state
+                        .next_world_due
+                        .insert(world.clone(), due.saturating_add(interval));
+                    due_worlds.push(world);
+                }
+            }
+            (global_due, due_worlds)
+        };
+        let config = self.config();
+        let available: Vec<String> = server
+            .world_ids()
+            .into_iter()
+            .map(|world| world.as_str().to_owned())
+            .collect();
+        if global_due {
+            let mut worlds = resolve_worlds(&config.worlds, &available);
+            worlds.retain(|world| {
+                !world_excluded(&config, world) && !config.world_schedules.contains_key(world)
+            });
+            if !worlds.is_empty()
+                && let Err(err) = self.trigger_backup_worlds(server, plugin_name, None, worlds)
+            {
+                server.logger().warn(
+                    crate::PLUGIN_NAME,
+                    &format!("scheduled backup failed: {err}"),
+                );
+            }
+        }
+        for world in due_worlds {
+            if world_excluded(&config, &world) {
+                continue;
+            }
+            if let Err(err) = self.trigger_backup_worlds(server, plugin_name, None, vec![world]) {
+                server.logger().warn(
+                    crate::PLUGIN_NAME,
+                    &format!("scheduled world backup failed: {err}"),
+                );
+            }
         }
         if let Err(err) = self.poll_snapshots(server, plugin_name) {
             server.logger().warn(
@@ -477,7 +704,25 @@ impl BackupService {
             .into_iter()
             .map(|world| world.as_str().to_owned())
             .collect();
-        let worlds = resolve_worlds(&config.worlds, &available);
+        let mut worlds = resolve_worlds(&config.worlds, &available);
+        worlds.retain(|world| !world_excluded(&config, world));
+        if worlds.is_empty() {
+            return Err(SdkError::InvalidArgument(
+                "no worlds remain to back up after exclusions".to_owned(),
+            ));
+        }
+        self.trigger_backup_worlds(server, plugin_name, label, worlds)
+    }
+
+    /// Queues a backup for an explicit world list (already resolved and filtered).
+    pub fn trigger_backup_worlds(
+        &self,
+        server: &mut dyn ServerContext,
+        plugin_name: &str,
+        label: Option<String>,
+        worlds: Vec<String>,
+    ) -> SdkResult<BackupOutcome> {
+        let config = self.config();
         let owner = self.snapshot_owner()?;
         if config.broadcast_alerts {
             server.broadcast(&Component::text(format!(
@@ -963,6 +1208,40 @@ impl BackupService {
         Ok(UnpinOutcome::Unpinned)
     }
 
+    /// Restores a completed backup into the confined restore directory.
+    pub fn restore(&self, server: &mut dyn ServerContext, id: &str) -> SdkResult<RestoreResult> {
+        let record = self.lock().ledger.find(id).cloned();
+        let Some(record) = record else {
+            return Ok(RestoreResult::NotFound);
+        };
+        if record.status != BackupStatus::Completed || record.archives.is_empty() {
+            return Ok(RestoreResult::NotCompleted);
+        }
+        let exclude_paths = self.config().exclude_paths;
+        let data_dir = server.data_dir().to_path_buf();
+        match restore_record(&data_dir, &record, &exclude_paths) {
+            Ok(outcome) => {
+                let mut state = self.lock();
+                state.panel_revision = state.panel_revision.saturating_add(1);
+                drop(state);
+                Ok(RestoreResult::Restored(outcome))
+            }
+            Err(err) => Err(SdkError::PluginError(err)),
+        }
+    }
+
+    /// Rolls back the most recent restore of `id`.
+    pub fn rollback(&self, server: &mut dyn ServerContext, id: &str) -> SdkResult<RollbackResult> {
+        if self.lock().ledger.find(id).is_none() {
+            return Ok(RollbackResult::NotFound);
+        }
+        let data_dir = server.data_dir().to_path_buf();
+        match rollback_restore(&data_dir, id) {
+            Ok(worlds) => Ok(RollbackResult::RolledBack(worlds)),
+            Err(_) => Ok(RollbackResult::Unavailable),
+        }
+    }
+
     pub fn delete(
         &self,
         server: &mut dyn ServerContext,
@@ -1156,6 +1435,13 @@ fn serialize_ledger(ledger: &ManifestLedger) -> SdkResult<String> {
 
 fn write_ledger(store: &dyn ConfigStore, ledger: &ManifestLedger) -> SdkResult<()> {
     store.save_raw(MANIFEST_PATH, &serialize_ledger(ledger)?)
+}
+
+fn world_excluded(config: &BackupConfig, world: &str) -> bool {
+    config
+        .exclude_worlds
+        .iter()
+        .any(|excluded| excluded.eq_ignore_ascii_case(world))
 }
 
 fn resolve_worlds(configured: &[String], available: &[String]) -> Vec<String> {
